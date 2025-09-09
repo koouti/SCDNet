@@ -1,0 +1,645 @@
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from debugpy.launcher import channel
+from models.resnet import resnet18
+from models.mdfm import MDFM
+from models.decoder_new import ChangeInformationExtractionModule, GuidedRefinementModule_concat, Decoder
+from models.proposed_module import Our_module#(32,32) #Our_module(64,64)
+from models.CrossAttention import MultiHeadCrossAttention, Residual, SPareMultiHeadCrossAttention#(channelY=32, channelS=32, ch_out=32)
+from tensorflow.python.ops.gen_sparse_ops import sparse_cross_hashed_eager_fallback
+####
+from torch.nn import Sequential as Seq
+from timm.models.layers import DropPath, to_2tuple, trunc_normal_
+from einops import rearrange
+# from remote.new_model_icme_11_21.vis_embedding import embedding
+
+
+class FFN(nn.Module):
+    def __init__(self, in_features, hidden_features=None, out_features=None,  drop_path=0.0):
+        super().__init__()
+        out_features = out_features or in_features
+        hidden_features = hidden_features or in_features
+        self.fc1 = nn.Sequential(
+            nn.Conv2d(in_features, hidden_features, 5, stride=1, padding=2,groups=in_features),
+            nn.BatchNorm2d(hidden_features),
+        )
+        self.act = nn.GELU()
+
+        self.fc2 = nn.Sequential(
+            nn.Conv2d(hidden_features, out_features, 5, stride=1, padding=2,groups=in_features),
+            nn.BatchNorm2d(out_features),
+        )
+        self.drop_path = DropPath(drop_path) if drop_path > 0. else nn.Identity()
+
+    def forward(self, x):
+        # FNN = DROP(BN.CONv2d.BN.CONv2d(.))
+
+        x = self.fc1(x)
+        x = self.act(x)
+
+        x = self.fc2(x)
+        x = self.drop_path(x)
+        return x
+
+class DiversityAttention(nn.Module):
+    def __init__(self, in_features, input_dim=64, hidden_dim = 16,hidden_features=None, out_features=None, drop_path=0.0, embedding = 512, heads = 2, reduced_dim = 64, hidden_channels = 16):
+        super().__init__()
+
+        self.drop_rate = drop_path
+        # embedding == channels
+        self.embedding = in_features
+        self.channels = in_features
+        self.heads = heads
+        self.hidden_channels = hidden_channels
+        self.hidden_dim = hidden_dim
+
+        # nn.Conv2d(hidden_features, 64, 5, stride=1, padding=2, groups=in_features)
+        # self.reduce = nn.Linear(input_dim, reduced_dim)  # 降维
+        self.ffn = FFN(self.channels, self.channels * 4, drop_path=self.drop_rate)
+        # embed_dim 必须能被 num_heads 整除
+        self.attention = nn.MultiheadAttention(embed_dim=self.embedding, num_heads=self.heads)
+        # self.expand = nn.Linear(reduced_dim, input_dim)  # 升维
+
+    def forward(self, x):
+
+        # 降采样，输入太大
+
+        batch_size, channels, height, width = x.shape
+        short_cut = x
+
+        x = self.ffn(x)
+
+        x = F.adaptive_avg_pool2d(x, (self.hidden_dim, self.hidden_dim))
+        x = x.permute(2, 3, 0, 1).reshape(self.hidden_dim * self.hidden_dim, batch_size, channels)  # [256*256, 2, 64]
+
+        '''
+        x = x.reshape(batch_size, channels, height * width)
+        # print(1)
+        x = self.reduce(x)
+
+        # print(1)
+        # 转换输入形状：[Batch, Channels, Height, Width] -> [H*W, Batch, Channels]
+        x = x.permute(2, 0, 1)
+
+        # 转换输入形状：[Batch, Channels, Height, Width] -> [H*W, Batch, Channels]
+        #x = x.permute(2, 3, 0, 1).reshape(height * width, batch_size, channels)  # [256*256, 2, 64]
+        '''
+
+        # nn.MultiheadAttention 期望输入为 (B, L, E) L为序列长度，E为嵌入维度
+        # attn_output：多头注意力的输出，形状为 [L, N, E]；
+        # attn_weights：注意力权重矩阵，形状为 [N, L, S]，表示每个序列元素的注意力分布。
+        attn_output, attn_weights = self.attention(x, x, x)
+        # [H*W, Batch, Channels] -> [Batch, Channels, H, W]
+        attn_output = attn_output.permute(1, 2, 0)
+
+        attn_output = attn_output.reshape(batch_size, channels, self.hidden_dim, self.hidden_dim)
+        attn_output = F.interpolate(attn_output, size=(height, width), mode='bilinear', align_corners=True)
+
+        return attn_output + short_cut
+
+
+class TwoLayerConv2d(nn.Sequential):
+    def __init__(self, in_channels, out_channels, kernel_size=3):
+        super().__init__(nn.Conv2d(in_channels, in_channels, kernel_size=kernel_size,
+                            padding=kernel_size // 2, stride=1, bias=False),
+                         nn.BatchNorm2d(in_channels),
+                         nn.ReLU(),
+                         nn.Conv2d(in_channels, out_channels, kernel_size=kernel_size,
+                            padding=kernel_size // 2, stride=1)
+                         )
+
+class CDNet(nn.Module):
+    def __init__(self, in_channels, out_channels, H, W):
+        super().__init__()
+
+        self.classifier = TwoLayerConv2d(in_channels=in_channels, out_channels=out_channels)
+        self.avg_pooling = torch.nn.AdaptiveMaxPool2d((H, W))
+        self.act1 = nn.ReLU()
+
+        self.conv1d = nn.Conv1d(in_channels, H , kernel_size=3, padding=1, groups=1, stride=1, bias=False)
+        self.conv1d_ = nn.Conv1d(H, in_channels , kernel_size=3, padding=1, groups=1, stride=1, bias=False)
+
+
+        self.fuse = MultiHeadCrossAttention(channelY=in_channels, channelS=out_channels, ch_out=out_channels)
+        
+        self.conv2d = nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1, groups=1, stride=1, bias=False)
+        self.act2 = nn.Sigmoid()
+        self.conv2d_ = nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1, groups=1, stride=1, bias=False)
+        self.residual = Residual(in_channels*2, out_channels)
+        
+    def forward(self, x1, x2):
+
+        # x:[B, C, H, W] x1:[2, 64, 128, 128]
+        # print(1)
+        c11 = self.classifier(x1)
+        c21 = self.classifier(x2) 
+ 
+        # c1:[B, C, H, W] c1:[2, 64, 128, 128]
+        # c2:[B, C, H, W] c2:[2, 64, 128, 128]
+        c12 = self.avg_pooling(c11)
+        c22 = self.avg_pooling(c21)
+
+        #  # c2:[B, C, H*W] c2:[2, 64, 16384]
+        c12 = rearrange(c12, 'b c h w -> b c (h w)')
+        c12 = self.act1(self.conv1d(c12))
+        c13 = self.conv1d_(c12)
+        
+        c22 = rearrange(c22, 'b c h w -> b c (h w)')
+        c22 = self.act1(self.conv1d(c22))
+        c23 = self.conv1d_(c22)
+
+
+        c14 = c13.reshape(x1.shape[0], x1.shape[1], x1.shape[2], x1.shape[3], )
+        c24 = c23.reshape(x2.shape[0], x2.shape[1], x2.shape[2], x2.shape[3], )
+
+        m11 = c14 * x1
+        m21 = c24 * x2
+
+        # m1、c21:[B, C, H， W] [2, 64, 128， 128]
+        #c21 = self.conv2d(m1)
+        #c21 = self.act2(c21)
+
+        #c22 = self.conv2d_(c21)
+
+        
+        c15 = self.fuse(m11, m21)
+
+        m12 = c15 * m11
+        m22 = c15 * m21
+        
+        d = torch.abs(m12 - m22)
+        
+        return d
+
+class DGMAANet(nn.Module):
+    def __init__(self, input_nc, output_nc, drop_path = 0.6, n_blocks = 5, heads = 4, embedding = 512):
+        super(DGMAANet, self).__init__()
+        self.backbone = resnet18(pretrained=True)
+        self.mid_d = 64
+
+        # 新参数
+        self.drop_path = drop_path
+        self.n_blocks = n_blocks
+        self.heads = heads
+        self.embedding = embedding
+
+        print("this version")
+
+        dpr = [x.item() for x in torch.linspace(0, drop_path, self.n_blocks)]
+        
+        self.conv0 = nn.Conv2d(64, 16, 1, stride=1, bias=False)
+        self.conv1 = nn.Conv2d(128, 16, 1, stride=1, bias=False)
+        self.conv2 = nn.Conv2d(256, 16, 1, stride=1, bias=False)
+        self.conv3 = nn.Conv2d(512, 16, 1, stride=1, bias=False)
+
+
+        self.convU0 = nn.Conv2d(16, 64, 1, stride=1, bias=False)
+        self.convU1 = nn.Conv2d(16, 128, 1, stride=1, bias=False)
+        self.convU2 = nn.Conv2d(16, 256, 1, stride=1, bias=False)
+        self.convU3 = nn.Conv2d(16, 512, 1, stride=1, bias=False)
+
+
+        #1.定义跳跃连接层
+        self.diversity = Seq(*[Seq(
+                                DiversityAttention(in_features = 16, heads = heads, drop_path=dpr[i]),
+                                nn.Conv2d(in_channels= 16, out_channels= 16, kernel_size=1)   #用1X1二维卷积等效linear层
+                                  ) for i in range(self.n_blocks)])
+
+        self.fuse1 = MultiHeadCrossAttention(channelY=64, channelS=64, ch_out=64)
+        self.fuse2 = MultiHeadCrossAttention(channelY=128, channelS=128, ch_out=128)
+        self.fuse3 = MultiHeadCrossAttention(channelY=256, channelS=256, ch_out=256)
+        self.fuse4 = MultiHeadCrossAttention(channelY=512, channelS=512, ch_out=512)
+
+
+
+        self.cdnet = CDNet(64,64,128,128)
+        self.cdnet2 = CDNet(128, 128, 64, 64)
+        self.cdnet3 = CDNet(256, 256, 32, 32)
+        self.cdnet4 = CDNet(512, 512, 16, 16)
+
+
+
+        # self.edge2 = nn.Conv2d(64,1,1,1,0)
+        # self.edge3 = nn.Conv2d(128,1,1,1,0)
+        # self.edge4 = nn.Conv2d(256,1,1,1,0)
+        # self.edge5 = nn.Conv2d(512,1,1,1,0)
+        # self.edge_all = nn.Conv2d(4,1,1,1,0)
+        # 
+        self.decoder = Decoder(self.mid_d, output_nc)
+
+    def forward(self, x1, x2):
+        # forward backbone resnet 72.412G 37.103M
+
+        print(1)
+        # x1:[2,3,512,512] x1_1:[2,64,256,256], x1_2:[2,64,128,128], x1_3:[2,128,64,64], x1_4:[2,256,32,32], x1_5:[2,512,16,16]
+        x1_1, x1_2, x1_3, x1_4, x1_5 = self.backbone.base_forward(x1)
+        x2_1, x2_2, x2_3, x2_4, x2_5 = self.backbone.base_forward(x2)
+        
+        
+        '''
+        cd1_2 = self.cdnet(x1_2)
+        cd1_3 = self.cdnet2(x1_3)
+        cd1_4 = self.cdnet3(x1_4)
+        cd1_5 = self.cdnet4(x1_5)
+
+        
+        cd2_2 = self.cdnet(x2_2)
+        cd2_3 = self.cdnet2(x2_3)
+        cd2_4 = self.cdnet3(x2_4)
+        cd2_5 = self.cdnet4(x2_5)
+
+        d2 = torch.abs(cd1_2-cd2_2)
+        d3 = torch.abs(cd1_3-cd2_3)
+        d4 = torch.abs(cd1_4-cd2_4)
+        d5 = torch.abs(cd1_5-cd2_5)
+        '''
+        
+        
+        d2 = self.cdnet(x1_2, x2_2)
+        d3 = self.cdnet2(x1_3, x2_3)
+        d4 = self.cdnet3(x1_4, x2_4)
+        d5 = self.cdnet4(x1_5, x2_5)
+        
+        
+        print(1)
+        cx1_2 = self.conv0(x1_2)
+        cx2_2 = self.conv0(x2_2)
+        cx1_3 = self.conv1(x1_3)
+        cx1_4 = self.conv2(x1_4)
+        cx1_5 = self.conv3(x1_5)
+        cx2_3 = self.conv1(x2_3)
+        cx2_4 = self.conv2(x2_4)
+        cx2_5 = self.conv3(x2_5)
+
+        #print(1)
+        # 1.权重共享，A，B图片在特征多样性提取过程中共享diversity模块的权重        
+        dx1_2 = self.diversity(cx1_2) 
+        dx1_3 = self.diversity(cx1_3)
+        dx1_4 = self.diversity(cx1_4)
+        dx1_5 = self.diversity(cx1_5)
+
+        dx2_2 = self.diversity(cx2_2)
+        dx2_3 = self.diversity(cx2_3)
+        dx2_4 = self.diversity(cx2_4)
+        dx2_5 = self.diversity(cx2_5)
+
+        
+        x1_2 = x1_2 + self.convU0(dx1_2)
+        x1_3 = x1_3 + self.convU1(dx1_3)
+        x1_4 = x1_4 + self.convU2(dx1_4)
+        x1_5 = x1_5 + self.convU3(dx1_5)
+        
+        x2_2 = x2_2 + self.convU0(dx2_2)
+        x2_3 = x2_3 + self.convU1(dx2_3)
+        x2_4 = x2_4 + self.convU2(dx2_4)
+        x2_5 = x2_5 + self.convU3(dx2_5)
+        
+        '''
+        x1_3 = x1_3 + dx1_3
+        x1_4 = x1_4 + dx1_4
+        x1_5 = x1_5 + dx1_5
+        '''
+        # x2_2 = x2_2 + dx2_2
+        # x2_3 = x2_3 + dx2_3
+        # x2_4 = x2_4 + dx2_4
+        # x2_5 = x2_5 + dx2_5
+
+
+        # print(1)
+        # torch.Size([4, 64, 256, 256]) #不用 x1_1 尾号是1的
+        # torch.Size([4, 64, 128, 128])
+        # torch.Size([4, 128, 64, 64])
+        # torch.Size([4, 256, 32, 32])
+        # torch.Size([4, 512, 16, 16])
+
+        # x1:[2,3,512,512] x1_1:[2,64,256,256], x1_2:[2,64,128,128], x1_3:[2,128,64,64], x1_4:[2,256,32,32], x1_5:[2,512,16,16]
+        # d1, d2, d3, d4, d5
+        #d5 = self.fuse4(x1_5, x2_5)  # 1/32
+        #d4 = self.fuse3(x1_4, x2_4)  # 1/16
+        #d3 = self.fuse2(x1_3, x2_3)  # 1/8
+        #d2 = self.fuse1(x1_2, x2_2)  # 1/4
+
+        # print(1)
+        # edge_d5 = self.edge5(d5)
+        # edge_d4 = self.edge4(d4)
+        # edge_d3 = self.edge3(d3)
+        # edge_d2 = self.edge2(d2)
+
+        # print(1)
+        # edge_d5 = F.interpolate(edge_d5, x1.size()[2:], mode='bilinear', align_corners=True) #通过interpolate函数对edge插值进行缩放
+        # edge_d4 = F.interpolate(edge_d4, x1.size()[2:], mode='bilinear', align_corners=True)
+        # edge_d3 = F.interpolate(edge_d3, x1.size()[2:], mode='bilinear', align_corners=True)
+        # edge_d2 = F.interpolate(edge_d2, x1.size()[2:], mode='bilinear', align_corners=True)
+
+        # print(1)
+        # edge = F.sigmoid(self.edge_all(torch.cat((edge_d5, edge_d4, edge_d3, edge_d2), dim=1)))
+        #print(d2.shape,d3.shape,d4.shape,d5.shape,"d2-d3-d4-d5")
+        #torch.Size([6, 64, 128, 128]) torch.Size([6, 128, 64, 64]) torch.Size([6, 256, 32, 32]) torch.Size([6, 512, 16, 16]) d2-d3-d4-d5
+        #print(edge.shape,"edge")
+
+        #  print(1)
+        # d5 = d5 * F.interpolate(edge, d5.size()[2:], mode='bilinear', align_corners=True) + d5
+        # d4 = d4 * F.interpolate(edge, d4.size()[2:], mode='bilinear', align_corners=True) + d4
+        # d3 = d3 * F.interpolate(edge, d3.size()[2:], mode='bilinear', align_corners=True) + d3
+        # d2 = d2 * F.interpolate(edge, d2.size()[2:], mode='bilinear', align_corners=True) + d2
+
+        # print(1)
+        
+        #F.interpolate(mask, x1.size()[2:], mode='bilinear', align_corners=True)
+        # ##DAM1
+        # d5_p, d4_p, d3_p, d2_p = self.CIEM1(d5, d4, d3, d2)
+        # d5, d4, d3, d2 = self.GRM1(d5, d4, d3, d2, d5_p, d4_p, d3_p, d2_p)
+
+        # ##DAM2
+        # d5_p, d4_p, d3_p, d2_p = self.CIEM2(d5, d4, d3, d2)
+        # # CIEM2 就是吧d5 d4 d3 d2 堆叠生成一个新的 然后再pool出来
+        # #不知道啥意思
+        
+        # d5, d4, d3, d2 = self.GRM2(d5, d4, d3, d2, d5_p, d4_p, d3_p, d2_p)
+        #self.GRM2 就是之前通过 双时态进行减法注意力 生成的dx  和  又 pool出来的dx_p进行双通道合并 然后输出
+        #([4, 512, 16, 16]) ([4, 256, 32, 32]) ([4, 128, 64, 64]) ([4, 64, 128, 128])
+        #([4, 64, 128, 128]) ([4, 128, 64, 64]) ([4, 256, 32, 32]) ([4, 512, 16, 16])
+        # ([4, 64, 128, 128]) ([4, 128, 64, 64]) ([4, 256, 32, 32]) ([4, 512, 16, 16])
+        
+        #print(".shape", d5.shape, d4.shape, d3.shape, d2.shape, x1_2.shape, x1_3.shape, x1_4.shape, x1_5.shape, x2_2.shape, x2_3.shape, x2_4.shape, x2_5.shape )
+        mask,decoder = self.decoder(d5, d4, d3, d2, x1_2, x1_3, x1_4, x1_5, x2_2, x2_3, x2_4, x2_5)
+        #print(mask.shape,"mask shape") [6, 2, 128, 128]
+
+        # print(1)
+
+        mask = F.interpolate(mask, x1.size()[2:], mode='bilinear', align_corners=True)
+        mask = torch.sigmoid(mask)
+
+        # print(1)
+        _ = []
+        return mask,_,decoder,x1_2,x1_5
+
+
+class SpareNet(nn.Module):
+    def __init__(self, in_channels, out_channels, H, W):
+        super().__init__()
+
+        self.classifier = TwoLayerConv2d(in_channels=in_channels, out_channels=out_channels)
+        self.avg_pooling = torch.nn.AdaptiveMaxPool2d((H, W))
+        self.act1 = nn.ReLU()
+
+        self.conv1d = nn.Conv1d(in_channels, H, kernel_size=3, padding=1, groups=1, stride=1, bias=False)
+        self.conv1d_ = nn.Conv1d(H, in_channels, kernel_size=3, padding=1, groups=1, stride=1, bias=False)
+
+        # self.fuse = MultiHeadCrossAttention(channelY=in_channels, channelS=out_channels, ch_out=out_channels)
+        self.fuse = SPareMultiHeadCrossAttention(channelY=in_channels, channelS=out_channels, ch_out=out_channels)
+
+        self.conv2d = nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1, groups=1, stride=1, bias=False)
+        self.act2 = nn.Sigmoid()
+        self.conv2d_ = nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1, groups=1, stride=1, bias=False)
+        self.residual = Residual(in_channels*2, out_channels)
+
+    def forward(self, x1, x2):
+        # x:[B, C, H, W] x1:[2, 64, 128, 128]
+        # print(1)
+        c11 = self.classifier(x1)
+        c21 = self.classifier(x2)
+
+        # c1:[B, C, H, W] c1:[2, 64, 128, 128]
+        # c2:[B, C, H, W] c2:[2, 64, 128, 128]
+        c12 = self.avg_pooling(c11)
+        c22 = self.avg_pooling(c21)
+
+        #  # c2:[B, C, H*W] c2:[2, 64, 16384]
+        c12 = rearrange(c12, 'b c h w -> b c (h w)')
+        c12 = self.act1(self.conv1d(c12))
+        c13 = self.conv1d_(c12)
+
+        c22 = rearrange(c22, 'b c h w -> b c (h w)')
+        c22 = self.act1(self.conv1d(c22))
+        c23 = self.conv1d_(c22)
+
+        c14 = c13.reshape(x1.shape[0], x1.shape[1], x1.shape[2], x1.shape[3], )
+        c24 = c23.reshape(x2.shape[0], x2.shape[1], x2.shape[2], x2.shape[3], )
+
+        m11 = c14 * x1
+        m21 = c24 * x2
+
+        fuse = self.residual(torch.cat([m11,m21], 1))
+        m12 = fuse * m11
+        m22 = fuse * m21
+
+        d = torch.abs(m12 - m22)
+        
+        #d = torch.abs(m11 - m21)
+
+        return d
+
+class ResAttention(nn.Module):
+    def __init__(self, channel = 512, num_class = 1000, la=0.2):
+        super(ResAttention, self).__init__()
+        self.la = la
+        self.fc = nn.Conv2d(in_channels=channel, out_channels= num_class, kernel_size=1, stride=1, bias=False)
+
+    def forward(self,x):
+        B,C,H,W = x.shape
+        # print(1)
+        # x12: [1,64,128,128] y_raw: [1, num_class: 1000, 128 * 128]
+        y_raw = self.fc(x).flatten(2)
+
+        # y_avg [1, num_class: 1000]
+        y_avg = torch.mean(y_raw, dim=2)
+
+        # y_max []
+        y_max = torch.max(y_raw, dim=2)
+        y_max = y_max.values
+
+        # 确保 self.la 是张量
+        la_tensor = torch.tensor(self.la, device=y_avg.device, dtype=y_avg.dtype)
+
+        score = y_avg + la_tensor * y_max
+
+        score = score.view(B,C,1,1)
+        x = x * score
+        # print(1)
+        return x
+
+
+class DiversityConv(nn.Module):
+    def __init__(self, in_features, input_dim=64, hidden_dim = 16,hidden_features=None, out_features=None, drop_path=0.0, embedding = 512, heads = 2, reduced_dim = 64, hidden_channels = 16):
+        super().__init__()
+
+        self.drop_rate = drop_path
+        # embedding == channels
+        self.embedding = in_features
+        self.channels = in_features
+        self.heads = heads
+        self.hidden_channels = hidden_channels
+        self.hidden_dim = hidden_dim
+
+        self.ffn = FFN(self.channels, self.channels * 4, drop_path=self.drop_rate)
+
+        self.ffn2 = FFN(self.channels, self.channels * 2, drop_path=self.drop_rate)
+        self.conv = nn.Conv2d(self.channels,self.channels,kernel_size=1, stride=1, bias=False)
+
+    def forward(self, x):
+
+        # 降采样，输入太大
+
+        batch_size, channels, height, width = x.shape
+        short_cut = x
+
+        x = self.ffn(x)
+        x = self.ffn2(x)
+
+        x = self.conv(x)
+
+        return x + short_cut
+'''
+class HighLowPassFilter(nn.Module):
+    def __init__(self, in_channels, kernel_size=3):
+        super(HighLowPassFilter, self).__init__()
+        self.in_channels = in_channels
+        self.kernel_size = kernel_size
+
+        # 低通滤波器（Gaussian Blur）
+        self.low_pass = nn.Conv2d(in_channels, in_channels, kernel_size, padding=kernel_size // 2, groups=in_channels,
+                                  bias=False)
+        self.low_pass.weight.data = self.get_gaussian_kernel(kernel_size, in_channels)
+        self.low_pass.weight.requires_grad = False  # 固定参数
+
+        # 卷积层用于融合
+        self.fusion = nn.Conv2d(2 * in_channels, in_channels, kernel_size=1, bias=False)
+
+    def get_gaussian_kernel(self, kernel_size, channels, sigma=1.0):
+        """ 生成用于低通滤波的高斯核 """
+        k = kernel_size // 2
+        x = torch.arange(-k, k + 1).float().view(1, -1)
+        y = torch.arange(-k, k + 1).float().view(-1, 1)
+        kernel = torch.exp(-(x ** 2 + y ** 2) / (2 * sigma ** 2))
+        kernel /= kernel.sum()
+        kernel = kernel.view(1, 1, kernel_size, kernel_size).repeat(channels, 1, 1, 1)
+        return kernel
+
+    def forward(self, x):
+        low_freq = self.low_pass(x)
+        high_freq = x - low_freq  # 高通信息为原始输入减去低通部分
+
+        # 拼接高、低频信息
+        fused = torch.cat([high_freq, low_freq], dim=1)
+
+        # 通过卷积层恢复到原始通道数
+        output = self.fusion(fused)
+
+        return output + x
+'''
+
+class HighLowPassFilter(nn.Module):
+    def __init__(self, in_channels, kernel_size=3):
+        super(HighLowPassFilter, self).__init__()
+        self.in_channels = in_channels
+        self.kernel_size = kernel_size
+
+        # 低通滤波器（可训练）
+        self.low_pass = nn.Conv2d(in_channels, in_channels, kernel_size, padding=kernel_size // 2, groups=in_channels,
+                                  bias=False)
+        self.low_pass.weight.data = self.get_gaussian_kernel(kernel_size, in_channels)
+        self.low_pass.weight.requires_grad = True  # 让低通滤波器可训练
+
+        # 归一化增强高频信息
+        self.norm = nn.BatchNorm2d(in_channels)
+
+        # 融合高低频信息
+        self.fusion = nn.Sequential(
+            nn.Conv2d(2 * in_channels, in_channels, kernel_size=3, padding=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.BatchNorm2d(in_channels)
+        )
+
+    def get_gaussian_kernel(self, kernel_size, channels, sigma=1.0):
+        """ 生成用于低通滤波的高斯核 """
+        k = kernel_size // 2
+        x = torch.arange(-k, k + 1).float().view(1, -1)
+        y = torch.arange(-k, k + 1).float().view(-1, 1)
+        kernel = torch.exp(-(x ** 2 + y ** 2) / (2 * sigma ** 2))
+        kernel /= kernel.sum()
+        kernel = kernel.view(1, 1, kernel_size, kernel_size).repeat(channels, 1, 1, 1)
+        return kernel
+
+    def forward(self, x):
+        low_freq = self.low_pass(x)
+        high_freq = x - 0.8 * low_freq  # 加权增强高频信息
+        high_freq = self.norm(high_freq)  # 归一化高频部分
+
+        # 拼接 & 加权融合
+        fused = torch.cat([0.7 * high_freq, 0.3 * low_freq], dim=1)
+
+        # 通过卷积恢复原始通道
+        output = self.fusion(fused)
+
+        return output
+
+
+class DFormer(nn.Module):
+    def __init__(self, input_nc, output_nc, drop_path=0.6, n_blocks=4, heads=4, factor=5, embedding=512):
+        super(DFormer, self).__init__()
+        self.backbone = resnet18(pretrained=True)
+        self.mid_d = 64
+
+        # 新参数
+        self.drop_path = drop_path
+        self.n_blocks = n_blocks
+        self.heads = heads
+        self.factor = factor
+        self.embedding = embedding
+
+        self.cdnet = SpareNet(64, 64, 128, 128)
+        self.cdnet2 = SpareNet(128, 128, 64, 64)
+        self.cdnet3 = SpareNet(256, 256, 32, 32)
+        self.cdnet4 = SpareNet(512, 512, 16, 16)
+
+        self.spa = SPareMultiHeadCrossAttention(channelY=64, channelS=64, heads=self.heads, factor=self.factor,ch_out=64)
+        self.spa2 = SPareMultiHeadCrossAttention(channelY=128, channelS=128, heads=self.heads, factor=self.factor,ch_out=128)
+        self.spa3 = SPareMultiHeadCrossAttention(channelY=256, channelS=256, heads=self.heads, factor=self.factor,ch_out=256)
+        self.spa4 = SPareMultiHeadCrossAttention(channelY=512, channelS=512, heads=self.heads, factor=self.factor,ch_out=512)
+        
+        self.hl = HighLowPassFilter(in_channels=64)
+        self.hl2 = HighLowPassFilter(in_channels=128)
+        self.hl3 = HighLowPassFilter(in_channels=256)
+        self.hl4 = HighLowPassFilter(in_channels=512)
+
+        self.decoder = Decoder(self.mid_d, output_nc)
+
+    def forward(self, x1, x2):
+        #x2 = x1
+        # forward backbone resnet 72.412G 37.103M
+
+        # x1:[2,3,512,512] x1_1:[2,64,256,256], x1_2:[2,64,128,128], x1_3:[2,128,64,64], x1_4:[2,256,32,32], x1_5:[2,512,16,16]
+        x1_1, x1_2, x1_3, x1_4, x1_5 = self.backbone.base_forward(x1)
+        x2_1, x2_2, x2_3, x2_4, x2_5 = self.backbone.base_forward(x2)       
+        
+        hx1_2, hx2_2 = self.hl(x1_2), self.hl(x2_2) 
+        hx1_3, hx2_3 = self.hl2(x1_3),self.hl2(x2_3)
+        hx1_4, hx2_4 = self.hl3(x1_4),self.hl3(x2_4)
+        hx1_5, hx2_5 = self.hl4(x1_5),self.hl4(x2_5)
+        
+
+        d2 = torch.abs(hx1_2 - hx2_2) ** 2
+        d3 = torch.abs(hx1_3 - hx2_3) ** 2
+        d4 = torch.abs(hx1_4 - hx2_4) ** 2
+        d5 = torch.abs(hx1_5 - hx2_5) ** 2
+              
+        x1_2, x2_2 = self.spa(x1_2, x2_2) 
+        x1_3, x2_3 = self.spa2(x1_3, x2_3) 
+        x1_4, x2_4 = self.spa3(x1_4, x2_4) 
+        x1_5, x2_5 = self.spa4(x1_5, x2_5) 
+      
+             
+        # print(".shape", d5.shape, d4.shape, d3.shape, d2.shape, x1_2.shape, x1_3.shape, x1_4.shape, x1_5.shape, x2_2.shape, x2_3.shape, x2_4.shape, x2_5.shape )
+        mask, decoder = self.decoder(d5, d4, d3, d2, x1_2, x1_3, x1_4, x1_5, x2_2, x2_3, x2_4, x2_5)
+        # print(mask.shape,"mask shape") [6, 2, 128, 128]
+
+        # print(1)
+
+        mask = F.interpolate(mask, x1.size()[2:], mode='bilinear', align_corners=True)
+        mask = torch.sigmoid(mask)
+
+        # print(1)
+        _ = []
+        return mask, _, decoder, x1_2, x1_5

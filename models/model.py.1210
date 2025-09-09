@@ -1,0 +1,312 @@
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from debugpy.launcher import channel
+from models.resnet import resnet18
+from models.mdfm import MDFM
+from models.decoder_new import ChangeInformationExtractionModule, GuidedRefinementModule_concat, Decoder
+from models.proposed_module import Our_module#(32,32) #Our_module(64,64)
+from models.CrossAttention import MultiHeadCrossAttention#(channelY=32, channelS=32, ch_out=32)
+from tensorflow.python.ops.gen_sparse_ops import sparse_cross_hashed_eager_fallback
+####
+from torch.nn import Sequential as Seq
+from timm.models.layers import DropPath, to_2tuple, trunc_normal_
+
+# from remote.new_model_icme_11_21.vis_embedding import embedding
+
+
+class FFN(nn.Module):
+    def __init__(self, in_features, hidden_features=None, out_features=None,  drop_path=0.0):
+        super().__init__()
+        out_features = out_features or in_features
+        hidden_features = hidden_features or in_features
+        self.fc1 = nn.Sequential(
+            nn.Conv2d(in_features, hidden_features, 5, stride=1, padding=2,groups=in_features),
+            nn.BatchNorm2d(hidden_features),
+        )
+        self.act = nn.GELU()
+        self.fc2 = nn.Sequential(
+            nn.Conv2d(hidden_features, out_features, 5, stride=1, padding=2,groups=in_features),
+            nn.BatchNorm2d(out_features),
+        )
+        self.drop_path = DropPath(drop_path) if drop_path > 0. else nn.Identity()
+
+    def forward(self, x):
+        # FNN = DROP(BN.CONv2d.BN.CONv2d(.))
+        # print(1)
+        x = self.fc1(x)
+        x = self.act(x)
+        # print(1)
+        x = self.fc2(x)
+        x = self.drop_path(x)
+        return x
+
+class DiversityAttention(nn.Module):
+    def __init__(self, in_features, input_dim, hidden_features=None, out_features=None, drop_path=0.0, embedding = 256, heads = 2, reduced_dim = 512):
+        super().__init__()
+
+        self.drop_rate = drop_path
+        # embedding == channels
+        self.embedding = in_features
+        self.channels = in_features
+        self.heads = heads
+        input_dim = 8*8
+        
+        self.reduce = nn.Linear(input_dim, reduced_dim)  # 降维
+        self.ffn = FFN(self.channels, self.channels * 4, drop_path=self.drop_rate)
+        # embed_dim 必须能被 num_heads 整除
+        self.attention = nn.MultiheadAttention(embed_dim=self.embedding, num_heads=self.heads)
+        self.expand = nn.Linear(reduced_dim, input_dim)  # 升维
+
+    def forward(self, x):
+
+        # 降采样，输入太大
+        x = F.adaptive_avg_pool2d(x, (8, 8))
+        batch_size, channels, height, width = x.shape
+        short_cut = x
+
+        x = self.ffn(x)
+        # print("ffn...")
+
+        x = x.reshape(batch_size, channels, height * width)
+        # print(1)
+        x = self.reduce(x)
+
+        # print(1)
+        # 转换输入形状：[Batch, Channels, Height, Width] -> [H*W, Batch, Channels]
+        x = x.permute(2, 0, 1)
+
+        # 转换输入形状：[Batch, Channels, Height, Width] -> [H*W, Batch, Channels]
+        #x = x.permute(2, 3, 0, 1).reshape(height * width, batch_size, channels)  # [256*256, 2, 64]
+
+        # nn.MultiheadAttention 期望输入为 (B, L, E) L为序列长度，E为嵌入维度
+        # attn_output：多头注意力的输出，形状为 [L, N, E]；
+        # attn_weights：注意力权重矩阵，形状为 [N, L, S]，表示每个序列元素的注意力分布。
+        attn_output, attn_weights = self.attention(x, x, x)
+        
+        #attn_output = x
+
+        # [H*W, Batch, Channels] -> [Batch, Channels, H, W]
+        # print(1)
+
+        attn_output = attn_output.permute(1, 2, 0)
+        attn_output = self.expand(attn_output)
+
+        # print(1)
+
+        attn_output = attn_output.reshape(batch_size, channels, height, width)
+        # print(1)
+        return attn_output + short_cut
+
+class DGMAANet(nn.Module):
+    def __init__(self, input_nc, output_nc, drop_path = 0.6, n_blocks = 2, heads = 2, embedding = 512):
+        super(DGMAANet, self).__init__()
+        self.backbone = resnet18(pretrained=True)
+        self.mid_d = 64
+
+        # 新参数
+        self.drop_path = drop_path
+        self.n_blocks = n_blocks
+        self.heads = heads
+        self.embedding = embedding
+
+        # self.fuse1 = Our_module(64,64)
+        # self.fuse2 = Our_module(128,128)
+        # self.fuse3 = Our_module(256,256)
+        # self.fuse4 = Our_module(512,512)
+        print("this version")
+
+        
+        dpr = [x.item() for x in torch.linspace(0, drop_path, self.n_blocks)]
+        '''
+        #1.定义跳跃连接层
+        self.diversity = Seq(*[Seq(
+                                DiversityAttention(in_features = 64, input_dim=256*256, drop_path=dpr[i]),
+                                nn.Conv2d(in_channels= 64, out_channels= 64, kernel_size=1)   #用1X1二维卷积等效linear层
+                                  ) for i in range(self.n_blocks)])
+        '''
+        self.diversity2 = Seq(*[Seq(
+                                DiversityAttention(in_features = 64, input_dim=128*128, drop_path=dpr[i]),
+                                nn.Conv2d(in_channels= 64, out_channels= 64, kernel_size=1)   #用1X1二维卷积等效linear层
+                                  ) for i in range(self.n_blocks)])
+        
+        
+        self.diversity3 = Seq(*[Seq(
+                                DiversityAttention(in_features = 128, input_dim=64*64, drop_path=dpr[i]),
+                                nn.Conv2d(in_channels= 128, out_channels= 128, kernel_size=1)   #用1X1二维卷积等效linear层
+                                  ) for i in range(self.n_blocks)])
+
+        self.diversity4 = Seq(*[Seq(
+                                DiversityAttention(in_features = 256, input_dim=32*32, drop_path=dpr[i]),
+                                nn.Conv2d(in_channels= 256, out_channels= 256, kernel_size=1)   #用1X1二维卷积等效linear层
+                                  ) for i in range(self.n_blocks)])
+
+        self.diversity5 = Seq(*[Seq(
+                                DiversityAttention(in_features = 512, input_dim=16*16, drop_path=dpr[i]),
+                                nn.Conv2d(in_channels= 512, out_channels= 512, kernel_size=1)   #用1X1二维卷积等效linear层
+                                  ) for i in range(self.n_blocks)])
+        '''
+        self.diversity22 = Seq(*[Seq(
+                                DiversityAttention(in_features = 64, input_dim=128*128, drop_path=dpr[i]),
+                                nn.Conv2d(in_channels= 64, out_channels= 64, kernel_size=1)   #用1X1二维卷积等效linear层
+                                  ) for i in range(self.n_blocks)])
+
+        self.diversity23 = Seq(*[Seq(
+                                DiversityAttention(in_features = 128, input_dim=64*64, drop_path=dpr[i]),
+                                nn.Conv2d(in_channels= 128, out_channels= 128, kernel_size=1)   #用1X1二维卷积等效linear层
+                                  ) for i in range(self.n_blocks)])
+
+        self.diversity24 = Seq(*[Seq(
+                                DiversityAttention(in_features = 256, input_dim=32*32, drop_path=dpr[i]),
+                                nn.Conv2d(in_channels= 256, out_channels= 256, kernel_size=1)   #用1X1二维卷积等效linear层
+                                  ) for i in range(self.n_blocks)])
+
+        self.diversity25 = Seq(*[Seq(
+                                DiversityAttention(in_features = 512, input_dim=16*16, drop_path=dpr[i]),
+                                nn.Conv2d(in_channels= 512, out_channels= 512, kernel_size=1)   #用1X1二维卷积等效linear层
+                                  ) for i in range(self.n_blocks)])
+
+        '''
+        self.fuse1 = MultiHeadCrossAttention(channelY=64, channelS=64, ch_out=64)
+        self.fuse2 = MultiHeadCrossAttention(channelY=128, channelS=128, ch_out=128)
+        self.fuse3 = MultiHeadCrossAttention(channelY=256, channelS=256, ch_out=256)
+        self.fuse4 = MultiHeadCrossAttention(channelY=512, channelS=512, ch_out=512)
+        
+        self.edge2 = nn.Conv2d(64,1,1,1,0)
+        self.edge3 = nn.Conv2d(128,1,1,1,0)
+        self.edge4 = nn.Conv2d(256,1,1,1,0)
+        self.edge5 = nn.Conv2d(512,1,1,1,0)
+        self.edge_all = nn.Conv2d(4,1,1,1,0)
+        
+        self.decoder = Decoder(self.mid_d, output_nc)
+
+    def forward(self, x1, x2):
+        # forward backbone resnet 72.412G 37.103M
+
+        # print(1)
+        # x1:[2,3,512,512] x1_1:[2,64,256,256], x1_2:[2,64,128,128], x1_3:[2,128,64,64], x1_4:[2,256,32,32], x1_5:[2,512,16,16]
+        x1_1, x1_2, x1_3, x1_4, x1_5 = self.backbone.base_forward(x1)
+        x2_1, x2_2, x2_3, x2_4, x2_5 = self.backbone.base_forward(x2)
+
+        #1.权重共享，A，B图片在特征多样性提取过程中共享diversity模块的权重
+        # x1_1 = self.diversity(x1_1)
+        # print(1)
+        # x1_2 = self.diversity2(x1_2)
+        # print(1)
+        #x1_3 = self.diversity3(x1_3)
+        # print(1)
+        #x1_4 = self.diversity4(x1_4)
+        #x1_5 = self.diversity5(x1_5)
+
+        # x2_1 = self.diversity(x2_1)
+        #x2_2 = self.diversity2(x2_2)
+        #x2_3 = self.diversity3(x2_3)
+        #x2_4 = self.diversity4(x2_4)
+        #x2_5 = self.diversity5(x2_5)
+        
+        #2.分别提取
+        # x1_1 = self.diversity(x1_1)
+        # print(1)
+        dx1_2 = self.diversity2(x1_2)
+        # print(1)
+        dx1_3 = self.diversity3(x1_3)
+        # print(1)
+        dx1_4 = self.diversity4(x1_4)
+        dx1_5 = self.diversity5(x1_5)
+
+        # x2_1 = self.diversity(x2_1)
+        dx2_2 = self.diversity2(x2_2)
+        dx2_3 = self.diversity3(x2_3)
+        dx2_4 = self.diversity4(x2_4)
+        dx2_5 = self.diversity5(x2_5)
+
+        # res
+        x1_2 = x1_2 + dx1_2
+        x1_3 = x1_3 + dx1_3
+        x1_4 = x1_4 + dx1_4
+        x1_5 = x1_5 + dx1_5
+
+        x2_2 = x2_2 + dx2_2
+        x2_3 = x2_3 + dx2_3
+        x2_4 = x2_4 + dx2_4
+        x2_5 = x2_5 + dx2_5
+
+        
+        # print(1)
+        # torch.Size([4, 64, 256, 256]) #不用 x1_1 尾号是1的
+        # torch.Size([4, 64, 128, 128])
+        # torch.Size([4, 128, 64, 64])
+        # torch.Size([4, 256, 32, 32])
+        # torch.Size([4, 512, 16, 16])
+
+        # x1:[2,3,512,512] x1_1:[2,64,256,256], x1_2:[2,64,128,128], x1_3:[2,128,64,64], x1_4:[2,256,32,32], x1_5:[2,512,16,16]
+        # d1, d2, d3, d4, d5
+        d5 = self.fuse4(x1_5, x2_5)  # 1/32
+        d4 = self.fuse3(x1_4, x2_4)  # 1/16
+        d3 = self.fuse2(x1_3, x2_3)  # 1/8
+        d2 = self.fuse1(x1_2, x2_2)  # 1/4
+
+        # print(1)
+        edge_d5 = self.edge5(d5)
+        edge_d4 = self.edge4(d4)
+        edge_d3 = self.edge3(d3)
+        edge_d2 = self.edge2(d2)
+
+        # print(1)
+        edge_d5 = F.interpolate(edge_d5, x1.size()[2:], mode='bilinear', align_corners=True) #通过interpolate函数对edge插值进行缩放
+        edge_d4 = F.interpolate(edge_d4, x1.size()[2:], mode='bilinear', align_corners=True)
+        edge_d3 = F.interpolate(edge_d3, x1.size()[2:], mode='bilinear', align_corners=True)
+        edge_d3 = self.edge3(d3)
+        edge_d2 = self.edge2(d2)
+
+        # print(1)
+        edge_d5 = F.interpolate(edge_d5, x1.size()[2:], mode='bilinear', align_corners=True) #通过interpolate函数对edge插值进行缩放
+        edge_d4 = F.interpolate(edge_d4, x1.size()[2:], mode='bilinear', align_corners=True)
+        edge_d3 = F.interpolate(edge_d3, x1.size()[2:], mode='bilinear', align_corners=True)
+        edge_d2 = F.interpolate(edge_d2, x1.size()[2:], mode='bilinear', align_corners=True)
+
+        # print(1)
+        edge = F.sigmoid(self.edge_all(torch.cat((edge_d5, edge_d4, edge_d3, edge_d2), dim=1)))
+        #print(d2.shape,d3.shape,d4.shape,d5.shape,"d2-d3-d4-d5")
+        #torch.Size([6, 64, 128, 128]) torch.Size([6, 128, 64, 64]) torch.Size([6, 256, 32, 32]) torch.Size([6, 512, 16, 16]) d2-d3-d4-d5
+        #print(edge.shape,"edge")
+
+        # print(1)
+        d5 = d5 * F.interpolate(edge, d5.size()[2:], mode='bilinear', align_corners=True) + d5
+        d4 = d4 * F.interpolate(edge, d4.size()[2:], mode='bilinear', align_corners=True) + d4
+        d3 = d3 * F.interpolate(edge, d3.size()[2:], mode='bilinear', align_corners=True) + d3
+        d2 = d2 * F.interpolate(edge, d2.size()[2:], mode='bilinear', align_corners=True) + d2
+
+        # print(1)
+        
+        #F.interpolate(mask, x1.size()[2:], mode='bilinear', align_corners=True)
+        # ##DAM1
+        # d5_p, d4_p, d3_p, d2_p = self.CIEM1(d5, d4, d3, d2)
+        # d5, d4, d3, d2 = self.GRM1(d5, d4, d3, d2, d5_p, d4_p, d3_p, d2_p)
+
+        # ##DAM2
+        # d5_p, d4_p, d3_p, d2_p = self.CIEM2(d5, d4, d3, d2)
+        # # CIEM2 就是吧d5 d4 d3 d2 堆叠生成一个新的 然后再pool出来
+        # #不知道啥意思
+        
+        # d5, d4, d3, d2 = self.GRM2(d5, d4, d3, d2, d5_p, d4_p, d3_p, d2_p)
+        #self.GRM2 就是之前通过 双时态进行减法注意力 生成的dx  和  又 pool出来的dx_p进行双通道合并 然后输出
+#([4, 512, 16, 16]) ([4, 256, 32, 32]) ([4, 128, 64, 64]) ([4, 64, 128, 128]) 
+#([4, 64, 128, 128]) ([4, 128, 64, 64]) ([4, 256, 32, 32]) ([4, 512, 16, 16]) 
+# ([4, 64, 128, 128]) ([4, 128, 64, 64]) ([4, 256, 32, 32]) ([4, 512, 16, 16])
+        
+        #print(".shape", d5.shape, d4.shape, d3.shape, d2.shape, x1_2.shape, x1_3.shape, x1_4.shape, x1_5.shape, x2_2.shape, x2_3.shape, x2_4.shape, x2_5.shape )
+        mask,decoder = self.decoder(d5, d4, d3, d2, x1_2, x1_3, x1_4, x1_5, x2_2, x2_3, x2_4, x2_5)
+        #print(mask.shape,"mask shape") [6, 2, 128, 128]
+
+        # print(1)
+        #print(mask.shape,"mask shape") [6, 2, 128, 128]
+
+        # print(1)
+
+        mask = F.interpolate(mask, x1.size()[2:], mode='bilinear', align_corners=True)
+        mask = torch.sigmoid(mask)
+
+        # print(1)
+
+        return mask,edge,decoder,x1_2,x1_5
